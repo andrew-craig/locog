@@ -2,6 +2,11 @@ package db
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -475,6 +480,168 @@ func TestGetDistinctValues_ValidColumns(t *testing.T) {
 		if len(values) == 0 {
 			t.Errorf("expected values for column %s", col)
 		}
+	}
+}
+
+func TestGetDistinctValues_SortedAndSkipsNulls(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	for _, svc := range []string{"worker", "api", "cron", "api", "worker"} {
+		db.InsertLog(ctx, &models.Log{Timestamp: time.Now(), Service: svc, Level: "info", Message: "msg", Host: "h-" + svc})
+	}
+	if _, err := db.conn.ExecContext(ctx,
+		`INSERT INTO logs (timestamp, service, level, message, host) VALUES (?, 'api', 'info', 'msg', NULL)`, time.Now()); err != nil {
+		t.Fatalf("insert with NULL host failed: %v", err)
+	}
+
+	services, err := db.getDistinctValues(ctx, "service")
+	if err != nil {
+		t.Fatalf("getDistinctValues(service) failed: %v", err)
+	}
+	if want := []string{"api", "cron", "worker"}; !reflect.DeepEqual(services, want) {
+		t.Errorf("services = %v, want %v", services, want)
+	}
+
+	hosts, err := db.getDistinctValues(ctx, "host")
+	if err != nil {
+		t.Fatalf("getDistinctValues(host) failed: %v", err)
+	}
+	if want := []string{"h-api", "h-cron", "h-worker"}; !reflect.DeepEqual(hosts, want) {
+		t.Errorf("hosts = %v, want %v", hosts, want)
+	}
+}
+
+func TestGetDistinctValues_EmptyTable(t *testing.T) {
+	db := newTestDB(t)
+
+	values, err := db.getDistinctValues(context.Background(), "service")
+	if err != nil {
+		t.Fatalf("getDistinctValues failed: %v", err)
+	}
+	if len(values) != 0 {
+		t.Errorf("expected no values, got %v", values)
+	}
+}
+
+func TestGetDistinctValues_LimitedTo100(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	logs := make([]models.Log, 0, 150)
+	for i := 0; i < 150; i++ {
+		logs = append(logs, sampleLog(fmt.Sprintf("svc-%03d", i), "info", "msg"))
+	}
+	if err := db.InsertBatch(ctx, logs); err != nil {
+		t.Fatalf("InsertBatch failed: %v", err)
+	}
+
+	values, err := db.getDistinctValues(ctx, "service")
+	if err != nil {
+		t.Fatalf("getDistinctValues failed: %v", err)
+	}
+	if len(values) != 100 {
+		t.Fatalf("expected 100 values, got %d", len(values))
+	}
+	if values[0] != "svc-000" || values[99] != "svc-099" {
+		t.Errorf("expected the first 100 values in order, got %s..%s", values[0], values[99])
+	}
+}
+
+// TestGetDistinctValues_UsesIndexSeek guards against regressing to a full
+// scan: every lookup of the next distinct value must seek via the index.
+func TestGetDistinctValues_UsesIndexSeek(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	for _, col := range []string{"service", "level", "host"} {
+		rows, err := db.conn.QueryContext(ctx, fmt.Sprintf(
+			`EXPLAIN QUERY PLAN SELECT MIN(%[1]s) FROM logs WHERE %[1]s > ?`, col), "")
+		if err != nil {
+			t.Fatalf("EXPLAIN failed for %s: %v", col, err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan failed: %v", err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+
+		joined := strings.Join(plan, "; ")
+		if !strings.Contains(joined, "SEARCH logs USING COVERING INDEX idx_"+col) {
+			t.Errorf("%s: expected index seek, got plan %q", col, joined)
+		}
+	}
+}
+
+func TestGetFilterOptions_CancelledCallerStillPopulatesCache(t *testing.T) {
+	db := newTestDB(t)
+	db.InsertLog(context.Background(), &models.Log{Timestamp: time.Now(), Service: "api", Level: "info", Message: "msg", Host: "host-1"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// The caller has already gone away, so this may return ctx.Err(); the
+	// shared refresh must still complete and fill the cache.
+	db.GetFilterOptions(ctx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if options, ok := db.cachedFilterOptions(); ok {
+			if !reflect.DeepEqual(options.Services, []string{"api"}) {
+				t.Errorf("cached services = %v, want [api]", options.Services)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cache was not populated after the caller cancelled")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestGetFilterOptions_ConcurrentCallers(t *testing.T) {
+	// Use a file database: each connection to ":memory:" is a separate database.
+	db, err := New(filepath.Join(t.TempDir(), "logs.db"))
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	ctx := context.Background()
+	db.InsertLog(ctx, &models.Log{Timestamp: time.Now(), Service: "api", Level: "info", Message: "msg", Host: "host-1"})
+	db.InsertLog(ctx, &models.Log{Timestamp: time.Now(), Service: "worker", Level: "error", Message: "msg", Host: "host-2"})
+
+	want := models.FilterOptions{
+		Services: []string{"api", "worker"},
+		Levels:   []string{"error", "info"},
+		Hosts:    []string{"host-1", "host-2"},
+	}
+
+	const callers = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := db.GetFilterOptions(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !reflect.DeepEqual(got, want) {
+				errs <- fmt.Errorf("got %+v, want %+v", got, want)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 
