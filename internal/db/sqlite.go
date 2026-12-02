@@ -11,6 +11,7 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+	"golang.org/x/sync/singleflight"
 	"locog/internal/models"
 )
 
@@ -26,9 +27,16 @@ type filterCache struct {
 
 const filterCacheTTL = 30 * time.Second
 
+// filterQueryTimeout bounds a filter options refresh. The refresh runs detached
+// from the requesting client's context so that a client disconnect (e.g. a proxy
+// timeout) doesn't cancel a query other callers are waiting on, and so that a
+// completed result still lands in the cache.
+const filterQueryTimeout = 2 * time.Minute
+
 type DB struct {
 	conn        *sql.DB
 	filterCache filterCache
+	filterGroup singleflight.Group
 }
 
 func New(dbPath string) (*DB, error) {
@@ -200,18 +208,50 @@ func (db *DB) QueryLogs(ctx context.Context, filter models.LogFilter) ([]models.
 	return logs, nil
 }
 
-func (db *DB) GetFilterOptions(ctx context.Context) (models.FilterOptions, error) {
-	// Check cache first
+// cachedFilterOptions returns the cached filter options if they are still fresh.
+func (db *DB) cachedFilterOptions() (models.FilterOptions, bool) {
 	db.filterCache.mu.RLock()
+	defer db.filterCache.mu.RUnlock()
 	if time.Now().Before(db.filterCache.expires) {
-		options := db.filterCache.options
-		db.filterCache.mu.RUnlock()
+		return db.filterCache.options, true
+	}
+	return models.FilterOptions{}, false
+}
+
+// GetFilterOptions returns the distinct services, levels and hosts. Results are
+// cached for filterCacheTTL; on a cache miss, concurrent callers share a single
+// database refresh via singleflight instead of each running their own queries.
+func (db *DB) GetFilterOptions(ctx context.Context) (models.FilterOptions, error) {
+	if options, ok := db.cachedFilterOptions(); ok {
 		slog.Debug("filter options served from cache")
 		return options, nil
 	}
-	db.filterCache.mu.RUnlock()
 
-	// Cache miss or expired - fetch from database
+	ch := db.filterGroup.DoChan("filter-options", func() (any, error) {
+		// Another refresh may have filled the cache while this caller waited.
+		if options, ok := db.cachedFilterOptions(); ok {
+			return options, nil
+		}
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), filterQueryTimeout)
+		defer cancel()
+		return db.loadFilterOptions(refreshCtx)
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return models.FilterOptions{}, res.Err
+		}
+		return res.Val.(models.FilterOptions), nil
+	case <-ctx.Done():
+		// The caller gave up, but the shared refresh keeps running and will
+		// populate the cache for the next request.
+		return models.FilterOptions{}, ctx.Err()
+	}
+}
+
+// loadFilterOptions queries the database for filter options and updates the cache.
+func (db *DB) loadFilterOptions(ctx context.Context) (models.FilterOptions, error) {
 	totalStart := time.Now()
 	var options models.FilterOptions
 
@@ -271,9 +311,21 @@ func (db *DB) getDistinctValues(ctx context.Context, column string) ([]string, e
 		return nil, fmt.Errorf("invalid column name: %s", column)
 	}
 
-	// Limit to 100 values to keep dropdowns usable
-	query := fmt.Sprintf("SELECT DISTINCT %s FROM logs WHERE %s IS NOT NULL ORDER BY %s LIMIT 100",
-		column, column, column)
+	// SELECT DISTINCT would scan every entry in the column's index, which is
+	// O(rows) and far too slow on a large table. Instead, walk the index with a
+	// recursive CTE ("loose index scan"): each step seeks straight to the next
+	// larger value, so the cost is O(distinct values * log rows). MIN() skips
+	// NULLs, and values come out in ascending order. LIMIT 100 keeps dropdowns
+	// usable and also stops the recursion early.
+	query := fmt.Sprintf(`
+		WITH RECURSIVE distinct_values(v) AS (
+			SELECT MIN(%[1]s) FROM logs
+			UNION ALL
+			SELECT (SELECT MIN(%[1]s) FROM logs WHERE %[1]s > distinct_values.v)
+			FROM distinct_values
+			WHERE distinct_values.v IS NOT NULL
+		)
+		SELECT v FROM distinct_values WHERE v IS NOT NULL LIMIT 100`, column)
 	rows, err := db.conn.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query distinct %s values: %w", column, err)
