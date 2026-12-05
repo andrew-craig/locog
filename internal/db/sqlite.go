@@ -348,17 +348,95 @@ func (db *DB) getDistinctValues(ctx context.Context, column string) ([]string, e
 	return values, nil
 }
 
+// deleteBatchSize is the number of rows removed per DELETE during retention
+// cleanup. Each batch is its own short transaction, so the write lock is only
+// held briefly and ingest can interleave between batches.
+const deleteBatchSize = 5000
+
+// deleteBatchPause is how long cleanup sleeps between batches. SQLite's lock is
+// not fair: without a pause, the cleanup loop would re-acquire the write lock
+// immediately and starve ingest requests waiting in their busy handler.
+const deleteBatchPause = 10 * time.Millisecond
+
+// DeleteOldLogs deletes logs with a timestamp older than olderThan. Rows are
+// removed in batches of deleteBatchSize, each committed separately, so:
+//   - the write lock is never held for long, and ingest keeps working;
+//   - progress is kept if ctx expires part way through (the count of rows
+//     deleted so far is returned alongside the error);
+//   - the WAL stays small, since each commit can be checkpointed.
+//
+// After deleting, the WAL is checkpointed and truncated (see CheckpointWAL).
+// Freed pages are reused by later inserts, so the database file stops growing
+// once retention keeps up, but it does not shrink.
 func (db *DB) DeleteOldLogs(ctx context.Context, olderThan time.Duration) (int64, error) {
+	return db.deleteOldLogs(ctx, olderThan, deleteBatchSize, deleteBatchPause)
+}
+
+func (db *DB) deleteOldLogs(ctx context.Context, olderThan time.Duration, batchSize int, pause time.Duration) (int64, error) {
 	cutoff := time.Now().Add(-olderThan)
-	result, err := db.conn.ExecContext(ctx, "DELETE FROM logs WHERE timestamp < ?", cutoff)
+
+	stmt, err := db.conn.PrepareContext(ctx, `
+		DELETE FROM logs WHERE id IN (
+			SELECT id FROM logs WHERE timestamp < ? LIMIT ?
+		)`)
 	if err != nil {
-		return 0, fmt.Errorf("failed to delete logs older than %s: %w", cutoff.Format(time.RFC3339), err)
+		return 0, fmt.Errorf("failed to prepare cleanup statement: %w", err)
 	}
-	affected, err := result.RowsAffected()
+	defer stmt.Close()
+
+	var total int64
+	for batch := 1; ; batch++ {
+		result, err := stmt.ExecContext(ctx, cutoff, batchSize)
+		if err != nil {
+			return total, fmt.Errorf("failed to delete logs older than %s (batch %d, %d rows deleted so far): %w",
+				cutoff.Format(time.RFC3339), batch, total, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("failed to get deleted row count (batch %d): %w", batch, err)
+		}
+		total += affected
+
+		if affected < int64(batchSize) {
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			return total, fmt.Errorf("cleanup stopped after %d rows (batch %d): %w", total, batch, ctx.Err())
+		case <-time.After(pause):
+		}
+	}
+
+	if total > 0 {
+		if err := db.CheckpointWAL(ctx); err != nil {
+			// The rows are already deleted; a failed checkpoint only means the
+			// WAL file stays large until the next one. Report but don't fail.
+			slog.Warn("wal checkpoint after cleanup failed", "error", err)
+		}
+	}
+
+	return total, nil
+}
+
+// CheckpointWAL copies the WAL back into the main database file and truncates
+// the WAL to zero bytes. SQLite's automatic checkpoints are PASSIVE and never
+// shrink the WAL file, so after a large delete it would otherwise keep its
+// high-water size on disk.
+func (db *DB) CheckpointWAL(ctx context.Context) error {
+	var busy, logFrames, checkpointed int
+	err := db.conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed)
 	if err != nil {
-		return 0, fmt.Errorf("failed to get deleted row count: %w", err)
+		return fmt.Errorf("wal checkpoint failed: %w", err)
 	}
-	return affected, nil
+	if busy != 0 {
+		// A reader or writer kept the checkpoint from completing; the next
+		// cleanup will try again.
+		slog.Warn("wal checkpoint could not complete", "log_frames", logFrames, "checkpointed_frames", checkpointed)
+		return nil
+	}
+	slog.Info("wal checkpoint completed")
+	return nil
 }
 
 func (db *DB) Close() error {

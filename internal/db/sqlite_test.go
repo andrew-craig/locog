@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -689,6 +691,167 @@ func TestDeleteOldLogs_NoMatch(t *testing.T) {
 	}
 	if deleted != 0 {
 		t.Errorf("expected 0 deleted logs, got %d", deleted)
+	}
+}
+
+// newFileTestDB creates a file-backed database. Use it where behaviour depends
+// on WAL mode or on several pool connections seeing the same data, neither of
+// which holds for ":memory:".
+func newFileTestDB(t *testing.T) (*DB, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "logs.db")
+	db, err := New(path)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, path
+}
+
+// insertAgedLogs inserts n logs with timestamps age in the past.
+func insertAgedLogs(t *testing.T, db *DB, n int, age time.Duration) {
+	t.Helper()
+	logs := make([]models.Log, n)
+	for i := range logs {
+		logs[i] = models.Log{
+			Timestamp: time.Now().Add(-age),
+			Service:   "svc",
+			Level:     "info",
+			Message:   fmt.Sprintf("log %d aged %s", i, age),
+			Host:      "h",
+		}
+	}
+	if err := db.InsertBatch(context.Background(), logs); err != nil {
+		t.Fatalf("InsertBatch failed: %v", err)
+	}
+}
+
+func countLogs(t *testing.T, db *DB) int {
+	t.Helper()
+	var n int
+	if err := db.conn.QueryRow("SELECT COUNT(*) FROM logs").Scan(&n); err != nil {
+		t.Fatalf("count failed: %v", err)
+	}
+	return n
+}
+
+func TestDeleteOldLogs_MultipleBatches(t *testing.T) {
+	db, _ := newFileTestDB(t)
+	insertAgedLogs(t, db, 25, 40*24*time.Hour)
+	insertAgedLogs(t, db, 5, time.Hour)
+
+	// 25 old rows with a batch size of 10 takes three batches, the last partial.
+	deleted, err := db.deleteOldLogs(context.Background(), 30*24*time.Hour, 10, 0)
+	if err != nil {
+		t.Fatalf("deleteOldLogs failed: %v", err)
+	}
+	if deleted != 25 {
+		t.Errorf("expected 25 deleted, got %d", deleted)
+	}
+	if got := countLogs(t, db); got != 5 {
+		t.Errorf("expected 5 remaining logs, got %d", got)
+	}
+}
+
+func TestDeleteOldLogs_ExactMultipleOfBatchSize(t *testing.T) {
+	db, _ := newFileTestDB(t)
+	insertAgedLogs(t, db, 20, 40*24*time.Hour)
+
+	deleted, err := db.deleteOldLogs(context.Background(), 30*24*time.Hour, 10, 0)
+	if err != nil {
+		t.Fatalf("deleteOldLogs failed: %v", err)
+	}
+	if deleted != 20 {
+		t.Errorf("expected 20 deleted, got %d", deleted)
+	}
+	if got := countLogs(t, db); got != 0 {
+		t.Errorf("expected 0 remaining logs, got %d", got)
+	}
+}
+
+func TestDeleteOldLogs_TimeoutKeepsCommittedBatches(t *testing.T) {
+	db, _ := newFileTestDB(t)
+	insertAgedLogs(t, db, 25, 40*24*time.Hour)
+	insertAgedLogs(t, db, 5, time.Hour)
+
+	// The pause between batches outlasts the deadline, so exactly one batch
+	// runs before the context expires.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	deleted, err := db.deleteOldLogs(ctx, 30*24*time.Hour, 10, time.Hour)
+	if err == nil {
+		t.Fatal("expected a context error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if deleted != 10 {
+		t.Errorf("expected 10 deleted before the deadline, got %d", deleted)
+	}
+	// The first batch was committed and is not rolled back.
+	if got := countLogs(t, db); got != 20 {
+		t.Errorf("expected 20 remaining logs, got %d", got)
+	}
+
+	// A later run finishes the job.
+	deleted, err = db.deleteOldLogs(context.Background(), 30*24*time.Hour, 10, 0)
+	if err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+	if deleted != 15 {
+		t.Errorf("expected 15 deleted on second run, got %d", deleted)
+	}
+}
+
+func TestDeleteOldLogs_TruncatesWAL(t *testing.T) {
+	db, path := newFileTestDB(t)
+	insertAgedLogs(t, db, 2000, 40*24*time.Hour)
+
+	if _, err := db.deleteOldLogs(context.Background(), 30*24*time.Hour, 500, 0); err != nil {
+		t.Fatalf("deleteOldLogs failed: %v", err)
+	}
+
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat wal: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("expected WAL truncated to 0 bytes, got %d", info.Size())
+	}
+}
+
+func TestDeleteOldLogs_IngestNotBlocked(t *testing.T) {
+	db, _ := newFileTestDB(t)
+	for i := 0; i < 20; i++ {
+		insertAgedLogs(t, db, 1000, 40*24*time.Hour)
+	}
+
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.deleteOldLogs(ctx, 30*24*time.Hour, 100, time.Millisecond)
+		done <- err
+	}()
+
+	// Inserts made while cleanup runs must succeed, not fail with
+	// "database is locked".
+	inserted := 0
+	for running := true; running; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("cleanup failed: %v", err)
+			}
+			running = false
+		default:
+			if err := db.InsertLog(ctx, &models.Log{Timestamp: time.Now(), Service: "svc", Level: "info", Message: "live", Host: "h"}); err != nil {
+				t.Fatalf("insert during cleanup failed: %v", err)
+			}
+			inserted++
+		}
+	}
+	if got := countLogs(t, db); got != inserted {
+		t.Errorf("expected %d remaining logs, got %d", inserted, got)
 	}
 }
 
