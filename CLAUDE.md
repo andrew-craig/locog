@@ -155,8 +155,11 @@ sequenceDiagram
 
     opt Cleanup routine (daily)
         API->>DB: DeleteOldLogs(7 days)
-        DB->>SQLite: DELETE FROM logs<br/>WHERE timestamp < cutoff
-        SQLite-->>DB: Rows deleted
+        loop Until a batch deletes < 5000 rows
+            DB->>SQLite: DELETE FROM logs WHERE id IN<br/>(SELECT id ... WHERE timestamp < cutoff LIMIT 5000)
+            SQLite-->>DB: Rows deleted (own transaction)
+        end
+        DB->>SQLite: PRAGMA wal_checkpoint(TRUNCATE)
         DB-->>API: Deleted count
     end
 ```
@@ -198,7 +201,7 @@ The database uses these pragmas for performance:
 
 ## Log Retention
 
-The service automatically deletes logs older than 7 days via a daily cleanup routine.
+The service automatically deletes logs older than 7 days via a daily cleanup routine (`DeleteOldLogs`). Deletion is batched (5,000 rows per transaction, with a short pause between batches) so the write lock is never held long enough to block ingest, and progress survives a timeout. Each run ends with `PRAGMA wal_checkpoint(TRUNCATE)` to shrink the WAL. Do not replace this with a single unbounded `DELETE`: on a large table it exceeds the timeout, rolls back, and blocks ingest with `database is locked`.
 
 ## Manual Testing
 

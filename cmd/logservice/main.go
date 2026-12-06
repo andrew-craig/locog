@@ -430,9 +430,13 @@ func (s *server) cleanupRoutine() {
 	}
 }
 
+// cleanupTimeout bounds one cleanup run. Deletion is batched and each batch
+// commits on its own, so hitting this limit keeps the rows already deleted and
+// the next run carries on; it only needs to be long enough to clear a backlog.
+const cleanupTimeout = time.Hour
+
 func (s *server) runCleanup() {
-	// Use a timeout context for cleanup operations
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 
 	// Delete logs older than the retention period
@@ -441,7 +445,7 @@ func (s *server) runCleanup() {
 	deleted, err := s.db.DeleteOldLogs(ctx, retentionPeriod)
 	duration := time.Since(start)
 	if err != nil {
-		slog.Error("cleanup failed: "+fmt.Sprintf("%v", err), "error", err, "duration_ms", duration.Milliseconds())
+		slog.Error("cleanup failed: "+fmt.Sprintf("%v", err), "error", err, "deleted", deleted, "duration_ms", duration.Milliseconds())
 	} else {
 		slog.Info("log cleanup completed", "deleted", deleted, "duration_ms", duration.Milliseconds())
 	}

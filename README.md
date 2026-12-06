@@ -618,15 +618,12 @@ Example:
 
 ### Database Cleanup
 
-The service automatically deletes logs older than 30 days. To change the retention period, modify `cmd/logservice/main.go`:
+The service deletes logs older than 7 days, once at startup and then daily. To change the retention period, edit `retentionPeriod` in `cmd/logservice/main.go`.
 
-```go
-deleted, err := database.DeleteOldLogs(30 * 24 * time.Hour) // Change 30 to desired days
-```
+Old rows are deleted in batches of 5,000, each in its own short transaction, so ingest keeps running during cleanup and a run that hits its time limit keeps the rows it already removed. After deleting, the service runs `PRAGMA wal_checkpoint(TRUNCATE)` so the WAL file shrinks back down.
 
-Manual cleanup:
+Freed pages are reused by new logs, so the database file stops growing once cleanup keeps up, but it does not shrink on its own. To reclaim disk space after a large backlog has been removed, stop the service and run (this needs free disk roughly equal to the database size):
 ```bash
-sqlite3 logs.db "DELETE FROM logs WHERE timestamp < datetime('now', '-30 days');"
 sqlite3 logs.db "VACUUM;"
 ```
 
