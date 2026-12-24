@@ -114,6 +114,67 @@ function updateMobileFilterSummary() {
     }
 }
 
+// Maps URL query parameters to the filter controls they set. The names match
+// the /api/logs parameters, except that start and end are plain dates
+// (YYYY-MM-DD) because that is what the date inputs hold.
+const URL_FILTERS = {
+    service: 'service',
+    level: 'level',
+    host: 'host',
+    search: 'search',
+    start: 'startTime',
+    end: 'endTime'
+};
+
+function applyFiltersFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+
+    Object.entries(URL_FILTERS).forEach(([param, id]) => {
+        const control = document.getElementById(id);
+        const value = params.get(param) || '';
+        if (control.tagName === 'SELECT') {
+            setSelectValue(control, value);
+        } else {
+            // Date inputs discard anything that is not a valid date.
+            control.value = value;
+        }
+    });
+
+    updateMobileFilterSummary();
+
+    // Drop anything that was not applied, such as an invalid date.
+    updateUrlFromFilters();
+}
+
+// Keep the address bar in step with the filters so the current view can be
+// bookmarked, shared or reloaded. Unrelated parameters are left alone.
+function updateUrlFromFilters() {
+    const url = new URL(window.location.href);
+
+    Object.entries(URL_FILTERS).forEach(([param, id]) => {
+        const value = document.getElementById(id).value;
+        if (value) {
+            url.searchParams.set(param, value);
+        } else {
+            url.searchParams.delete(param);
+        }
+    });
+
+    if (url.href !== window.location.href) {
+        history.replaceState(history.state, '', url);
+    }
+}
+
+// Select a value, adding an option for it if there is none. A filter from the
+// URL is applied before the options have loaded, and may name a value that no
+// stored log currently has.
+function setSelectValue(select, value) {
+    if (!Array.from(select.options).some(option => option.value === value)) {
+        select.add(new Option(value, value));
+    }
+    select.value = value;
+}
+
 // Load filter options on page load
 async function loadFilterOptions() {
     try {
@@ -147,10 +208,9 @@ function populateSelect(id, values) {
         });
     }
 
-    // Restore previous selection if it still exists
-    if (values && values.includes(currentValue)) {
-        select.value = currentValue;
-    }
+    // Restore the previous selection, even if it is not among the values, so
+    // the control always shows the filter that the logs were loaded with.
+    setSelectValue(select, currentValue);
 }
 
 async function loadLogs() {
@@ -469,6 +529,7 @@ function attachLogEntryHandlers(entry) {
 ['service', 'level', 'host', 'startTime', 'endTime'].forEach(id => {
     document.getElementById(id).addEventListener('change', () => {
         updateMobileFilterSummary();
+        updateUrlFromFilters();
         loadLogs();
     });
 });
@@ -478,7 +539,10 @@ let searchTimeout;
 document.getElementById('search').addEventListener('input', () => {
     clearTimeout(searchTimeout);
     updateMobileFilterSummary();
-    searchTimeout = setTimeout(loadLogs, 500);
+    searchTimeout = setTimeout(() => {
+        updateUrlFromFilters();
+        loadLogs();
+    }, 500);
 });
 
 // Streaming mode toggle
@@ -598,6 +662,7 @@ function matchesCurrentFilters(log) {
 
 // Initial load
 initTheme();
+applyFiltersFromUrl();
 loadFilterOptions();
 loadLogs();
 updateStreamToggle();

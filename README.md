@@ -177,6 +177,25 @@ The web UI provides:
 - Auto-refresh every 10 seconds
 - Color-coded log levels
 
+#### Filtering via the URL
+
+Filters can be passed as query parameters, so a view can be linked to or bookmarked:
+
+```
+http://localhost:5081/?service=api-service&level=ERROR&search=timeout
+```
+
+| Parameter | Description |
+|-----------|-------------|
+| `service` | Exact service name |
+| `level` | Exact log level, as stored (e.g. `ERROR`) |
+| `host` | Exact host name |
+| `search` | Text to find in messages |
+| `start` | Show logs from this date (UTC, `YYYY-MM-DD`) |
+| `end` | Show logs up to and including this date (UTC, `YYYY-MM-DD`) |
+
+All parameters are optional, and invalid dates are ignored. The URL updates as you change filters in the UI. URL-encode values containing special characters.
+
 ### Manual Log Ingestion (for testing)
 
 ```bash
