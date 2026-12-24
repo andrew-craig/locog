@@ -141,6 +141,9 @@ function applyFiltersFromUrl() {
     });
 
     updateMobileFilterSummary();
+
+    // Drop anything that was not applied, such as an invalid date.
+    updateUrlFromFilters();
 }
 
 // Keep the address bar in step with the filters so the current view can be
