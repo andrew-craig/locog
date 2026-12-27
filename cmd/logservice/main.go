@@ -126,7 +126,12 @@ func main() {
 		slog.Error("failed to create static file system: " + fmt.Sprintf("%v", err))
 		os.Exit(1)
 	}
-	mux.Handle("/", http.FileServer(http.FS(staticFS)))
+	staticHandler, err := newStaticHandler(staticFS)
+	if err != nil {
+		slog.Error("failed to prepare web UI", "error", err)
+		os.Exit(1)
+	}
+	mux.Handle("/", staticHandler)
 
 	httpServer := &http.Server{
 		Addr:    *addr,

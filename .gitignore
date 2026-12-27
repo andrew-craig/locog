@@ -7,7 +7,7 @@
 *.dll
 *.so
 *.dylib
-logservice
+/logservice
 
 # Test binary, built with `go test -c`
 *.test
